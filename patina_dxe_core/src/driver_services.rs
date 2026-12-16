@@ -14,9 +14,7 @@ use core::ptr::NonNull;
 use patina::{
     driver,
     error::EfiError,
-    uefi::device_path::walker::{
-        concat_device_path_to_boxed_slice, copy_device_path_to_boxed_slice, is_device_path_end,
-    },
+    uefi::device_path::walker::{concat_device_path_to_boxed_slice, is_device_path_end},
 };
 
 use patina::standard::efi::{self, protocols::device_path::Protocol};
@@ -190,50 +188,35 @@ fn get_all_driver_bindings() -> Vec<*mut efi::protocols::driver_binding::Protoco
     driver_bindings
 }
 
-// authenticate a connect call through the security2 arch protocol
 fn authenticate_connect(
     controller_handle: efi::Handle,
     remaining_device_path: Option<NonNull<Protocol>>,
     recursive: bool,
 ) -> Result<(), EfiError> {
-    if let Ok(device_path) =
+    let Ok(security2_ptr) = PROTOCOL_DB.locate_protocol(patina::pi::protocol::security2::PROTOCOL_GUID.into_inner())
+    else {
+        return Ok(());
+    };
+    // As in CoreConnectController, a failed path lookup skips only the policy check.
+    let Ok(device_path) =
         PROTOCOL_DB.get_interface_for_handle(controller_handle, efi::protocols::device_path::PROTOCOL_GUID)
-    {
-        let device_path = device_path.cast::<efi::protocols::device_path::Protocol>();
-        if let Ok(security2_ptr) =
-            PROTOCOL_DB.locate_protocol(patina::pi::protocol::security2::PROTOCOL_GUID.into_inner())
-        {
-            // SAFETY: a non-null installed Security2 interface must point to its protocol structure.
-            let security2 =
-                unsafe { security2_ptr.cast::<patina::pi::protocol::security2::Security2Protocol>().as_ref() }
-                    .ok_or(EfiError::DeviceError)?;
-            let file_path = {
-                if recursive {
-                    copy_device_path_to_boxed_slice(device_path)
-                } else if let Some(remaining_path) = remaining_device_path {
-                    concat_device_path_to_boxed_slice(device_path, remaining_path.as_ptr())
-                } else {
-                    copy_device_path_to_boxed_slice(device_path)
-                }
-            };
-
-            if let Ok(mut file_path) = file_path {
-                let security_status = (security2.file_authentication)(
-                    security2_ptr.cast(),
-                    file_path.as_mut_ptr().cast(),
-                    core::ptr::null_mut(),
-                    0,
-                    false,
-                );
-                EfiError::status_to_result(security_status)?;
-            }
-        }
-    }
-    //if there is no device path on the controller handle,
-    //or if there is no security2 protocol instance,
-    //or any of the device paths are malformed,
-    //then above will fall through to here, and no authentication is performed.
-    Ok(())
+    else {
+        return Ok(());
+    };
+    debug_assert!(!device_path.is_null());
+    let device_path = NonNull::new(device_path.cast::<Protocol>()).ok_or(EfiError::InvalidParameter)?;
+    // SAFETY: A non-null installed Security2 interface points to its protocol structure.
+    let security2 = unsafe { security2_ptr.cast::<patina::pi::protocol::security2::Security2Protocol>().as_ref() }
+        .ok_or(EfiError::DeviceError)?;
+    let mut joined;
+    let path = if let Some(remaining) = remaining_device_path.filter(|_| !recursive) {
+        joined = concat_device_path_to_boxed_slice(device_path.as_ptr(), remaining.as_ptr())?;
+        joined.as_mut_ptr().cast()
+    } else {
+        device_path.as_ptr()
+    };
+    let status = (security2.file_authentication)(security2_ptr.cast(), path, core::ptr::null_mut(), 0, false);
+    EfiError::status_to_result(status)
 }
 
 fn core_connect_single_controller(
@@ -241,8 +224,6 @@ fn core_connect_single_controller(
     driver_handles: Vec<efi::Handle>,
     remaining_device_path: Option<NonNull<Protocol>>,
 ) -> Result<(), EfiError> {
-    PROTOCOL_DB.validate_handle(controller_handle)?;
-
     //The following sources for driver instances are considered per UEFI Spec 2.10 section 7.3.12:
     //1. Context Override
     let mut driver_candidates = Vec::new();
@@ -360,6 +341,7 @@ pub unsafe fn core_connect_controller(
     remaining_device_path: Option<NonNull<Protocol>>,
     recursive: bool,
 ) -> Result<(), EfiError> {
+    PROTOCOL_DB.validate_handle(handle)?;
     authenticate_connect(handle, remaining_device_path, recursive)?;
 
     let return_status = core_connect_single_controller(handle, driver_handles, remaining_device_path);
@@ -1147,69 +1129,44 @@ mod tests {
     #[test]
     fn test_authenticate_connect_with_security2_protocol() {
         with_locked_state(|| {
-            use std::sync::atomic::{AtomicBool, Ordering};
+            use patina::{pi::protocol::security2, uefi::device_path::walker::device_path_as_slice};
 
-            // Track whether security2 was called
-            static SECURITY2_CALLED: AtomicBool = AtomicBool::new(false);
+            static CONTROLLER_PATH: [u8; 16] = patina::devpath!("PciRoot(0)");
 
-            // Mock file_authentication function with proper UEFI calling convention
-            extern "efiapi" fn mock_file_authentication(
-                _this: *mut u8,
-                _device_path: *mut u8,
-                _file_buffer: *mut u8,
-                _file_size: usize,
-                _boot_policy: bool,
+            extern "efiapi" fn file_authentication(
+                _: *mut security2::Security2Protocol,
+                path: *mut Protocol,
+                _: *mut c_void,
+                _: usize,
+                _: bool,
             ) -> efi::Status {
-                SECURITY2_CALLED.store(true, Ordering::SeqCst);
-                efi::Status::SUCCESS
+                if path.cast_const().cast::<u8>() == CONTROLLER_PATH.as_ptr() {
+                    return efi::Status::ACCESS_DENIED;
+                }
+                if device_path_as_slice(path) == Ok(&patina::devpath!("PciRoot(0)/Pci(1,0)")[..]) {
+                    return efi::Status::SECURITY_VIOLATION;
+                }
+                efi::Status::DEVICE_ERROR
             }
 
-            // Create a mock Security2 protocol that uses the extern function
-            #[repr(C)]
-            struct MockSecurity2Protocol {
-                file_authentication: extern "efiapi" fn(
-                    this: *mut u8,
-                    device_path: *mut u8,
-                    file_buffer: *mut u8,
-                    file_size: usize,
-                    boot_policy: bool,
-                ) -> efi::Status,
-            }
-
-            let security2 = Box::new(MockSecurity2Protocol { file_authentication: mock_file_authentication });
-            let security2_ptr = Box::into_raw(security2).cast::<core::ffi::c_void>();
-
-            // Install the security2 protocol in the protocol database
-            let (_, _) = PROTOCOL_DB
+            let mut security = security2::Security2Protocol { file_authentication };
+            let (agent, _) = PROTOCOL_DB
+                .install_protocol_interface(None, security2::PROTOCOL_GUID.into_inner(), (&raw mut security).cast())
+                .unwrap();
+            assert_eq!(authenticate_connect(agent, None, false), Ok(()));
+            let (controller, _) = PROTOCOL_DB
                 .install_protocol_interface(
                     None,
-                    patina::pi::protocol::security2::PROTOCOL_GUID.into_inner(),
-                    security2_ptr,
+                    efi::protocols::device_path::PROTOCOL_GUID,
+                    CONTROLLER_PATH.as_ptr().cast_mut().cast(),
                 )
                 .unwrap();
 
-            // Create a proper END device path that should be safe to process
-            let device_path = Box::new(efi::protocols::device_path::Protocol {
-                r#type: efi::protocols::device_path::TYPE_END,
-                sub_type: efi::protocols::device_path::End::SUBTYPE_ENTIRE,
-                length: [4, 0],
-            });
-            let device_path_ptr = Box::into_raw(device_path).cast::<core::ffi::c_void>();
-
-            let (controller_handle, _) = PROTOCOL_DB
-                .install_protocol_interface(None, efi::protocols::device_path::PROTOCOL_GUID, device_path_ptr)
-                .unwrap();
-
-            // Reset the flag
-            SECURITY2_CALLED.store(false, Ordering::SeqCst);
-
-            // Call authenticate_connect
-            let result = authenticate_connect(controller_handle, None, false);
-
-            assert!(result.is_ok(), "authenticate_connect should succeed");
-
-            // Verify that security2.file_authentication was actually called
-            assert!(SECURITY2_CALLED.load(Ordering::SeqCst), "security2.file_authentication should have been called");
+            let mut suffix = patina::devpath!("Pci(1,0)");
+            let remaining = NonNull::new(suffix.as_mut_ptr().cast());
+            assert_eq!(authenticate_connect(controller, None, false), Err(EfiError::AccessDenied));
+            assert_eq!(authenticate_connect(controller, remaining, true), Err(EfiError::AccessDenied));
+            assert_eq!(authenticate_connect(controller, remaining, false), Err(EfiError::SecurityViolation));
         });
     }
 
